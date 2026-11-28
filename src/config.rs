@@ -131,6 +131,8 @@ pub struct Config {
     pub ffprobe_bin: String,
     pub photo_max_dim: u32,
     pub max_photo_bytes: u64,
+    /// Largest decoded image the resizer will attempt (memory guard); bigger ones go out as documents.
+    pub resize_max_pixels: u64,
     pub max_upload_bytes: u64,
     pub send_backlog: bool,
     pub spoiler_mode: SpoilerMode,
@@ -141,12 +143,20 @@ pub struct Config {
     pub seen_cap: usize,
     /// Total listing pages fetched per subreddit per cycle while catching up (1 = no paging).
     pub catchup_max_pages: usize,
-    /// Posts older than this are never sent while catching up (ZERO = no limit).
+    /// While catching up, posts older than this are skipped and marked seen (ZERO = never skip,
+    /// the default: nothing is dropped unless the operator opts in).
     pub catchup_max_age: Duration,
     /// Due retries attempted per cycle.
     pub retry_batch: usize,
-    /// A failing post is given up on (marked seen) after this many attempts.
+    /// After this many failed attempts a post is "parked": retried only every `parked_retry`, but
+    /// NEVER marked seen or dropped. 0 = never park (keep the normal backoff forever).
     pub max_delivery_attempts: u8,
+    /// Longest wait between normal retries of a failing post.
+    pub max_retry_backoff: Duration,
+    /// Wait between retries of a parked post (4x for permanent failures such as oversize files).
+    pub parked_retry: Duration,
+    /// Post ids (from logs) to re-queue at startup even though they were marked seen earlier.
+    pub recover_post_ids: Vec<String>,
     /// Total time allowed to look up one gallery's media list.
     pub gallery_resolve_timeout: Duration,
     /// Stop the browser between polls to free memory on small hosts.
@@ -174,6 +184,18 @@ where
 
 fn truthy(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// "1y51fx2, t3_1y5hiyu ..." -> ["1y51fx2", "1y5hiyu"]
+pub fn parse_post_ids(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let id = part.trim().trim_start_matches("t3_").to_ascii_lowercase();
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 fn flag(get: Get, key: &str, default: bool) -> bool {
@@ -440,6 +462,7 @@ impl Config {
             // Telegram needs width+height <= 10000; it displays photos at <= 2560 px anyway.
             photo_max_dim: num(get, "PHOTO_MAX_DIM", 2560u32)?.clamp(320, 4999),
             max_photo_bytes: 10 * 1024 * 1024,
+            resize_max_pixels: num(get, "RESIZE_MAX_PIXELS", 40_000_000u64)?.clamp(1_000_000, 400_000_000),
             max_upload_bytes: match first(get, &["MAX_UPLOAD_BYTES", "MAX_MEDIA_DOWNLOAD_BYTES"]) {
                 Some(v) => v.trim().parse::<u64>().map_err(|e| anyhow!("MAX_UPLOAD_BYTES: {e}"))?,
                 None => 50 * 1024 * 1024,
@@ -451,7 +474,8 @@ impl Config {
                 None if flag(get, "BLUR_SPOILERS", true) => SpoilerMode::Mark,
                 None => SpoilerMode::Ignore,
             },
-            include_nsfw: flag(get, "INCLUDE_NSFW", true),
+            // ALLOW_NSFW is the preferred name; the older INCLUDE_NSFW keeps working. Default: allowed.
+            include_nsfw: first(get, &["ALLOW_NSFW", "INCLUDE_NSFW"]).map(|v| truthy(&v)).unwrap_or(true),
             dedupe_media: flag(get, "DEDUPE_MEDIA", true),
             caption: CaptionOpts {
                 title: flag(get, "INCLUDE_TITLE", true),
@@ -465,9 +489,12 @@ impl Config {
             } else {
                 1
             },
-            catchup_max_age: Duration::from_secs(num(get, "CATCHUP_MAX_AGE_HOURS", 72u64)?.min(24 * 365) * 3600),
+            catchup_max_age: Duration::from_secs(num(get, "CATCHUP_MAX_AGE_HOURS", 0u64)?.min(24 * 365) * 3600),
             retry_batch: num(get, "RETRY_BATCH", 3usize)?.clamp(1, 20),
-            max_delivery_attempts: num(get, "MAX_DELIVERY_ATTEMPTS", 8u8)?.max(1),
+            max_delivery_attempts: num(get, "MAX_DELIVERY_ATTEMPTS", 8u8)?,
+            max_retry_backoff: duration_secs(get, "MAX_RETRY_BACKOFF_SECS", 6 * 3600, 60, 7 * 86_400)?,
+            parked_retry: duration_secs(get, "PARKED_RETRY_SECS", 6 * 3600, 300, 30 * 86_400)?,
+            recover_post_ids: parse_post_ids(&get("RECOVER_POST_IDS").unwrap_or_default()),
             gallery_resolve_timeout: duration_secs(get, "GALLERY_RESOLVE_TIMEOUT_SECS", 120, 10, 600)?,
             browser_idle_shutdown: flag(get, "BROWSER_IDLE_SHUTDOWN", true),
             silent_as_animation: flag(get, "SILENT_VIDEO_AS_ANIMATION", true),
@@ -673,11 +700,34 @@ mod tests {
     }
 
     #[test]
+    fn allow_nsfw_is_the_default_and_both_names_work() {
+        let on = cfg(&[("TELEGRAM_BOT_TOKEN", "x")], false).unwrap();
+        assert!(on.include_nsfw);
+        let off = cfg(&[("TELEGRAM_BOT_TOKEN", "x"), ("ALLOW_NSFW", "false")], false).unwrap();
+        assert!(!off.include_nsfw);
+        let legacy = cfg(&[("TELEGRAM_BOT_TOKEN", "x"), ("INCLUDE_NSFW", "no")], false).unwrap();
+        assert!(!legacy.include_nsfw);
+        // the new name wins when both are set
+        let both = cfg(&[("TELEGRAM_BOT_TOKEN", "x"), ("ALLOW_NSFW", "true"), ("INCLUDE_NSFW", "false")], false).unwrap();
+        assert!(both.include_nsfw);
+    }
+
+    #[test]
+    fn recover_post_ids_are_parsed_defensively() {
+        assert_eq!(parse_post_ids("1y51fx2, t3_1Y5HIYU;1y51fx2  bad/id 1y5pvme"), vec!["1y51fx2", "1y5hiyu", "1y5pvme"]);
+        assert!(parse_post_ids("").is_empty());
+        let c = cfg(&[("TELEGRAM_BOT_TOKEN", "x"), ("RECOVER_POST_IDS", "1y51fx2,1y5hiyu")], false).unwrap();
+        assert_eq!(c.recover_post_ids, vec!["1y51fx2", "1y5hiyu"]);
+    }
+
+    #[test]
     fn catchup_defaults_and_overrides() {
         let d = cfg(&[("TELEGRAM_BOT_TOKEN", "x")], false).unwrap();
         assert_eq!(d.catchup_max_pages, 6);
-        assert_eq!(d.catchup_max_age, Duration::from_secs(72 * 3600));
+        assert!(d.catchup_max_age.is_zero(), "nothing may be dropped by default");
         assert_eq!((d.retry_batch, d.max_delivery_attempts), (3, 8));
+        assert_eq!((d.max_retry_backoff, d.parked_retry), (Duration::from_secs(21600), Duration::from_secs(21600)));
+        assert!(d.recover_post_ids.is_empty() && d.include_nsfw);
         assert!(d.browser_idle_shutdown && d.silent_as_animation && d.health_enabled);
         assert_eq!(d.watchdog, Duration::from_secs(900));
         let w = cfg(&[("TELEGRAM_BOT_TOKEN", "x"), ("WATCHDOG_SECS", "0")], false).unwrap();

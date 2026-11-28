@@ -11,7 +11,7 @@ use tokio::{
     time::{sleep, timeout, Instant},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -473,6 +473,24 @@ async fn navigate_and_extract(cdp: &mut Cdp, target: &str, url: &str, step: Dura
         if result.get("success").and_then(Value::as_bool) == Some(false) {
             bail!("Lightpanda rejected REDDIT_SESSION_COOKIE");
         }
+    }
+    // Adult-content gate: old Reddit shows its "are you over eighteen?" page to NSFW communities
+    // unless this cookie is present. Best effort: a refusal here must never stop the fetch.
+    if reddit_session_cookie.is_none() {
+        let _ = cdp.call("Network.enable", json!({}), s, step).await;
+    }
+    match cdp
+        .call(
+            "Network.setCookie",
+            json!({ "name": "over18", "value": "1", "domain": ".reddit.com", "path": "/", "secure": true, "sameSite": "Lax" }),
+            s,
+            step,
+        )
+        .await
+    {
+        Ok(r) if r.get("success").and_then(Value::as_bool) == Some(false) => debug!("browser refused the over18 cookie"),
+        Ok(_) => {}
+        Err(e) => debug!("could not set the over18 cookie: {e:#}"),
     }
     cdp.events.clear();
     let nav = cdp.call("Page.navigate", json!({ "url": url }), s, step).await?;

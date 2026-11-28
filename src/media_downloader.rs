@@ -256,6 +256,7 @@ pub async fn fetch_reddit_video(client: &Client, ffmpeg: &str, id: &str, max_tot
         }
         match download(client, &url, max_total, "mp4", request_timeout).await {
             Ok(t) => {
+                tracing::info!(post_video = %id, rendition = %name, bytes = t.size().await, "video rendition selected");
                 video = Some(t);
                 break;
             }
@@ -277,6 +278,7 @@ pub async fn fetch_reddit_video(client: &Client, ffmpeg: &str, id: &str, max_tot
         }
         match download(client, &url, 20 * 1024 * 1024, "mp4", request_timeout).await {
             Ok(a) => {
+                tracing::info!(post_video = %id, rendition = %name, "audio rendition selected");
                 audio = Some(a);
                 break;
             }
@@ -466,30 +468,80 @@ pub fn parse_dims(s: &str) -> Result<(u64, u64)> {
 
 /// Downscales an image to a JPEG whose longest side is <= `max_dim` so it can be sent as a
 /// native Telegram photo. Refuses absurdly large pixel counts (decoder RAM ~4 bytes/pixel).
-pub async fn shrink_image(ffmpeg: &str, ffprobe: &str, input: &Path, max_dim: u32, quality: u8) -> Result<TempFile> {
+/// How to shrink an image: explicit target sizes (computed here, not by ffmpeg expressions) so
+/// the filter chain cannot mis-evaluate, plus JPEG low-resolution decoding to cut memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizePlan {
+    pub scale_w: u32,
+    pub scale_h: u32,
+    pub pad_w: u32,
+    pub pad_h: u32,
+    /// `-lowres N` (JPEG only): decode at 1/2^N size. 0 = normal decode.
+    pub lowres: u8,
+}
+
+impl ResizePlan {
+    /// Pixels ffmpeg will actually hold in memory after decoding.
+    pub fn decoded_pixels(&self, w: u32, h: u32) -> u64 {
+        (u64::from(w >> self.lowres)).max(1) * (u64::from(h >> self.lowres)).max(1)
+    }
+}
+
+/// Fit within `max_dim` (long side), then pad so the aspect ratio stays under Telegram's 20:1.
+/// (Telegram also requires width+height <= 10000; `max_dim` is clamped well below that.)
+pub fn resize_plan(w: u32, h: u32, max_dim: u32, jpeg: bool) -> ResizePlan {
+    let longest = w.max(h).max(1);
+    let factor = if longest > max_dim { f64::from(max_dim) / f64::from(longest) } else { 1.0 };
+    let scale_w = ((f64::from(w) * factor).round() as u32).max(1);
+    let scale_h = ((f64::from(h) * factor).round() as u32).max(1);
+    let pad_w = scale_w.max(scale_h.div_ceil(19));
+    let pad_h = scale_h.max(scale_w.div_ceil(19));
+    let mut lowres = 0u8;
+    if jpeg {
+        for level in [3u8, 2, 1] {
+            if (w >> level) >= scale_w && (h >> level) >= scale_h {
+                lowres = level;
+                break;
+            }
+        }
+    }
+    ResizePlan { scale_w, scale_h, pad_w, pad_h, lowres }
+}
+
+/// Resizes to a JPEG that Telegram accepts as a photo. `max_pixels` bounds the decoded size so a
+/// huge PNG/WebP cannot exhaust a small host (measured: ~4.2 bytes/pixel for PNG, ~2.8 for JPEG,
+/// and far less for JPEG with low-res decoding). Callers fall back to a document when this fails.
+pub async fn shrink_image(ffmpeg: &str, ffprobe: &str, input: &Path, max_dim: u32, quality: u8, max_pixels: u64) -> Result<TempFile> {
     let (w, h) = probe_dims(ffprobe, input).await?;
-    if w * h > 50_000_000 {
-        bail!("image is {w}x{h}; too many pixels to resize within the memory budget");
+    let (w32, h32) = (u32::try_from(w).unwrap_or(u32::MAX), u32::try_from(h).unwrap_or(u32::MAX));
+    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let plan = resize_plan(w32, h32, max_dim, ext == "jpg" || ext == "jpeg");
+    let decoded = plan.decoded_pixels(w32, h32);
+    if decoded > max_pixels {
+        bail!("image is {w}x{h}; {decoded} pixels to decode exceeds RESIZE_MAX_PIXELS={max_pixels} (JPEG images are decoded at reduced size; other formats cannot be)");
     }
     let out = TempFile::new("jpg");
-    // Scale down, then pad tall/wide strips with white so the ratio stays under Telegram's 20:1
-    // limit (same idea as the Python bot's Pillow padding) -> still a native photo.
-    let vf = format!(
-        "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,\
-         pad='max(iw,ceil(ih/19))':'max(ih,ceil(iw/19))':'(ow-iw)/2':'(oh-ih)/2':white"
-    );
+    let mut vf = format!("scale={}:{}", plan.scale_w, plan.scale_h);
+    if plan.pad_w != plan.scale_w || plan.pad_h != plan.scale_h {
+        vf.push_str(&format!(",pad={}:{}:(ow-iw)/2:(oh-ih)/2:white", plan.pad_w, plan.pad_h));
+    }
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-nostdin", "-loglevel", "error", "-y", "-threads", "1", "-i"])
+    cmd.args(["-nostdin", "-loglevel", "error", "-y", "-threads", "1"]);
+    if plan.lowres > 0 {
+        cmd.args(["-lowres", &plan.lowres.to_string()]);
+    }
+    cmd.arg("-i")
         .arg(input)
         .args(["-frames:v", "1", "-vf", &vf, "-pix_fmt", "yuvj420p", "-q:v", &quality.to_string()])
         .arg(out.path())
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let status = timeout(Duration::from_secs(90), cmd.status())
+    let output = timeout(Duration::from_secs(90), cmd.output())
         .await
         .map_err(|_| anyhow!("ffmpeg resize timed out"))??;
-    if !status.success() {
-        bail!("ffmpeg resize exited with {status}");
+    if !output.status.success() || out.size().await == 0 {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg resize exited with {}: {}", output.status, detail.trim().chars().take(200).collect::<String>());
     }
     Ok(out)
 }
@@ -503,6 +555,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn resize_plan_uses_explicit_sizes_that_never_trip_the_pad_filter() {
+        // The size from the production log (PHOTO_INVALID_DIMENSIONS, then a failed resize).
+        let p = resize_plan(6071, 8598, 2560, true);
+        assert_eq!((p.scale_w, p.scale_h, p.pad_w, p.pad_h, p.lowres), (1808, 2560, 1808, 2560, 1));
+        // Never padded below the scaled size, never above 19:1.
+        for (w, h) in [(5000u32, 7000u32), (4000, 5667), (6070, 8598), (100, 7000), (7000, 100), (1, 1), (3, 3000)] {
+            let q = resize_plan(w, h, 2560, false);
+            assert!(q.pad_w >= q.scale_w && q.pad_h >= q.scale_h, "{w}x{h}");
+            assert!(q.pad_h <= q.pad_w * 19 && q.pad_w <= q.pad_h * 19, "{w}x{h}");
+            assert!(q.pad_w + q.pad_h <= 10_000 && q.lowres == 0, "{w}x{h}");
+        }
+        // Small images are not enlarged; strips are padded to 19:1.
+        let small = resize_plan(800, 600, 2560, true);
+        assert_eq!((small.scale_w, small.scale_h, small.lowres), (800, 600, 0));
+        let strip = resize_plan(100, 7000, 2560, false);
+        assert_eq!((strip.scale_w, strip.scale_h, strip.pad_w), (37, 2560, 135));
+    }
+
+    #[test]
+    fn jpeg_lowres_reduces_decoded_pixels_but_other_formats_do_not() {
+        let jpeg = resize_plan(6071, 8598, 2560, true);
+        let png = resize_plan(6071, 8598, 2560, false);
+        assert_eq!(png.lowres, 0);
+        assert!(jpeg.decoded_pixels(6071, 8598) < png.decoded_pixels(6071, 8598));
+        // Low-res decoding must never drop below the target size.
+        assert!((6071 >> jpeg.lowres) >= jpeg.scale_w && (8598 >> jpeg.lowres) >= jpeg.scale_h);
+    }
 
     #[test]
     fn content_type_decides_extension() {

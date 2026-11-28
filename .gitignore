@@ -2,3 +2,17 @@ target/
 .env
 verify-report.txt
 *.log
+.env.*
+!.env.example
+/target/
+/logs/
+/tmp/
+/temp/
+/cache/
+/data/
+*.db
+*.sqlite
+*.sqlite3
+seen_posts.json
+reddit_state.json
+bot_state.json

@@ -388,9 +388,9 @@ async fn fetch_test(args: &[String]) -> Result<()> {
     match reddit_parser::parse_page(&json, 10)? {
         reddit_parser::PageStatus::Ok(posts) => {
             for p in &posts {
-                println!("{} | u/{} | {:?} | {}", p.id, p.author, p.media, p.title);
+                println!("{} | u/{} | {:?} | nsfw={} crosspost={} created_ms={} | {}", p.id, p.author, p.media, p.nsfw, p.crosspost, p.created_ms, p.title);
             }
-            println!("{} posts", posts.len());
+            println!("{} posts, {} marked NSFW", posts.len(), posts.iter().filter(|p| p.nsfw).count());
             if posts.is_empty() {
                 std::process::exit(2);
             }
@@ -409,8 +409,8 @@ async fn fetch_test(args: &[String]) -> Result<()> {
 
 /// `reddit-telegram-bot media-test <chat_id> <media_url>` : real download + upload path.
 async fn media_test(args: &[String]) -> Result<()> {
-    let chat = args.get(2).ok_or_else(|| anyhow!("usage: media-test <chat_id> <media_url> [spoiler]"))?;
-    let url = args.get(3).ok_or_else(|| anyhow!("usage: media-test <chat_id> <media_url> [spoiler]"))?;
+    let chat = args.get(2).ok_or_else(|| anyhow!("usage: media-test <chat_id> <media_url> [spoiler|-] [nsfw]"))?;
+    let url = args.get(3).ok_or_else(|| anyhow!("usage: media-test <chat_id> <media_url> [spoiler|-] [nsfw]"))?;
     let cfg = Arc::new(Config::from_env(false)?);
     let http = http_client()?;
     let tg = telegram::Telegram::new(http.clone(), cfg.telegram_base.clone(), cfg.telegram_token.clone(), cfg.telegram_timeout);
@@ -424,7 +424,7 @@ async fn media_test(args: &[String]) -> Result<()> {
         media: reddit_parser::classify_media(url),
         subreddit: "test".into(),
         spoiler: args.get(4).map(|a| a == "spoiler").unwrap_or(false),
-        nsfw: false,
+        nsfw: args.get(5).map(|a| a == "nsfw").unwrap_or(false),
         created_ms: 0,
         crosspost: false,
     };

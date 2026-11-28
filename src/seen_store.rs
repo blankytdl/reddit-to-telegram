@@ -11,7 +11,8 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tracing::{info, warn};
+use tokio::io::AsyncWriteExt;
+use tracing::{debug, info, warn};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingDelivery {
@@ -25,6 +26,18 @@ pub struct PendingDelivery {
     pub retry_at_unix: u64,
     #[serde(default)]
     pub gallery_index: usize,
+    /// Journal flag: delivery of this post was started and has not been confirmed. If the bot dies
+    /// mid-delivery the record survives, so the post is retried instead of being lost.
+    #[serde(default)]
+    pub processing: bool,
+    /// Retry budget used up (or permanently undeliverable for now). The post is NOT marked seen: it
+    /// is still retried, just slowly, and stays visible in the logs and the state file.
+    #[serde(default)]
+    pub parked: bool,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub first_failed_unix: u64,
 }
 
 /// "Last log" of one subreddit/channel/sort stream, used to catch up on posts missed while the
@@ -188,6 +201,32 @@ impl SeenStore {
         self.dirty = true;
     }
 
+    /// Forgets a seen-id (recovery of posts that were marked seen without being delivered).
+    pub fn remove_seen(&mut self, key: &str) -> bool {
+        if !self.set.remove(key) {
+            return false;
+        }
+        self.order.retain(|k| k != key);
+        self.dirty = true;
+        true
+    }
+
+    pub fn is_parked(&self, chat: &str, id: &str) -> bool {
+        self.pending.get(&pending_key(chat, id)).is_some_and(|p| p.parked)
+    }
+
+    pub fn pending_first_failed(&self, chat: &str, id: &str) -> Option<u64> {
+        self.pending.get(&pending_key(chat, id)).map(|p| p.first_failed_unix).filter(|t| *t > 0)
+    }
+
+    /// (total records, waiting for a retry, parked after exhausting the retry budget, being delivered)
+    pub fn pending_counts(&self) -> (usize, usize, usize, usize) {
+        let parked = self.pending.values().filter(|p| p.parked).count();
+        let processing = self.pending.values().filter(|p| p.processing && !p.parked).count();
+        let waiting = self.pending.len() - parked - processing;
+        (self.pending.len(), waiting, parked, processing)
+    }
+
     pub fn remove_pending(&mut self, chat: &str, id: &str) {
         if self.pending.remove(&pending_key(chat, id)).is_some() {
             self.dirty = true;
@@ -252,7 +291,7 @@ impl SeenStore {
         }
         self.last_flush = Some(tokio::time::Instant::now());
         self.dirty = false;
-        info!(ids = self.order.len(), path = %self.path.display(), "seen state saved to host storage");
+        debug!(ids = self.order.len(), path = %self.path.display(), "seen state saved to host storage");
     }
 
     /// Save only when dirty and the configured local save interval has elapsed.
@@ -278,9 +317,18 @@ async fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         }
     }
     let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, bytes)
+    // Write + fsync the temp file before the rename, so a crash or power loss can never leave a
+    // truncated state file in place of the good one.
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .with_context(|| format!("cannot create temporary state file {}", tmp.display()))?;
+    file.write_all(bytes)
         .await
         .with_context(|| format!("cannot write temporary state file {}", tmp.display()))?;
+    file.sync_all()
+        .await
+        .with_context(|| format!("cannot sync temporary state file {}", tmp.display()))?;
+    drop(file);
     tokio::fs::rename(&tmp, path)
         .await
         .with_context(|| format!("cannot replace state file {}", path.display()))?;
@@ -361,6 +409,10 @@ mod tests {
             attempts: 2,
             retry_at_unix: 12345,
             gallery_index: 3,
+            processing: false,
+            parked: false,
+            last_error: String::new(),
+            first_failed_unix: 0,
         });
         s.flush().await;
 
@@ -398,5 +450,76 @@ mod tests {
         tokio::fs::write(&p, b"{not-json").await.unwrap();
         assert!(SeenStore::open(p.clone(), 100).await.is_err());
         let _ = std::fs::remove_file(&p);
+    }
+
+    fn pending_for(post: &Post, parked: bool, processing: bool) -> PendingDelivery {
+        PendingDelivery {
+            chat: "@c".into(),
+            post: post.clone(),
+            media_only: true,
+            attempts: 9,
+            retry_at_unix: 5,
+            gallery_index: 2,
+            processing,
+            parked,
+            last_error: "gallery extraction failed".into(),
+            first_failed_unix: 77,
+        }
+    }
+
+    #[tokio::test]
+    async fn parked_and_processing_records_survive_a_restart_and_are_never_seen() {
+        let path = tmp("states");
+        let _ = std::fs::remove_file(&path);
+        let post = Post {
+            subreddit: "x".into(),
+            id: "abc".into(),
+            title: "t".into(),
+            author: "a".into(),
+            permalink: "/r/x/comments/abc/t/".into(),
+            media: crate::reddit_parser::Media::Gallery("abc".into()),
+            source_url: String::new(),
+            spoiler: false,
+            nsfw: true,
+            created_ms: 0,
+            crosspost: false,
+        };
+        let mut s = SeenStore::new(path.clone(), 100);
+        s.upsert_pending(pending_for(&post, true, false));
+        let mut other = post.clone();
+        other.id = "def".into();
+        s.upsert_pending(pending_for(&other, false, true));
+        s.flush().await;
+
+        let r = SeenStore::open(path.clone(), 100).await.unwrap();
+        // a parked or in-flight post is retried, never treated as delivered
+        assert!(!r.contains("abc") && !r.contains("@c|abc") && r.has_pending("@c", "abc"));
+        assert_eq!(r.pending_counts(), (2, 0, 1, 1));
+        let kept = r.pending_due(u64::MAX, 10);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|p| p.parked && p.last_error.contains("gallery") && p.first_failed_unix == 77 && p.post.nsfw));
+        assert_eq!(r.pending_first_failed("@c", "abc"), Some(77));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn old_pending_records_without_new_fields_still_load() {
+        let path = tmp("oldpending");
+        let _ = std::fs::remove_file(&path);
+        let json = r#"{"ids":["x"],"subs":[],"pending":[{"chat":"@c","post":{"subreddit":"s","id":"p1","title":"t","author":"a","permalink":"/r/s/comments/p1/t/","media":"None","source_url":"","spoiler":false,"nsfw":false},"media_only":true,"attempts":3,"retry_at_unix":1,"gallery_index":0}]}"#;
+        tokio::fs::write(&path, json).await.unwrap();
+        let r = SeenStore::open(path.clone(), 100).await.unwrap();
+        assert_eq!(r.pending_counts(), (1, 1, 0, 0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remove_seen_forgets_ids_for_recovery() {
+        let mut s = SeenStore::new(tmp("recover"), 100);
+        s.insert("@c|abc");
+        s.insert("@c|def");
+        assert!(s.remove_seen("@c|abc"));
+        assert!(!s.contains("@c|abc") && s.contains("@c|def"));
+        assert!(!s.remove_seen("@c|abc"));
     }
 }

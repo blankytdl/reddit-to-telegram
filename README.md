@@ -28,7 +28,7 @@ Your existing Python implementation is untouched: this lives in its own director
 - For `new` feeds, each poll follows the listing's `after` cursor page by page until a page ends in posts already handled, the page cap `CATCHUP_MAX_PAGES` is hit, or posts older than the checkpoint (minus 3 h for late-approved posts) or `CATCHUP_MAX_AGE_HOURS` are reached. Everything unseen is delivered oldest-first. In normal operation that is still one page load per subreddit.
 - This fixes the main cause of missed posts: a busy subreddit pushing more than `POST_LIMIT` posts onto the first page between polls, or the bot being offline/rate-limited. A warning is logged when the window is exhausted.
 - **Crossposts** used to be dropped silently in media-only mode (their URL is the original's permalink). They are now resolved to the original's image/video/gallery/link.
-- A failed fetch is retried once with a fresh browser; one page failing mid-catch-up no longer discards the pages already read; a failing post is given up on after `MAX_DELIVERY_ATTEMPTS`.
+- A failed fetch is retried once with a fresh browser; one page failing mid-catch-up no longer discards the pages already read; a failing post is retried with backoff and, after `MAX_DELIVERY_ATTEMPTS`, *parked* (retried slowly) but never dropped or marked seen (see Delivery guarantees).
 - Mature-content/quarantine interstitials are now reported instead of looking like an empty subreddit.
 - First run is unchanged: a stream with no history is seeded, not flooded (`SEND_BACKLOG_ON_FIRST_RUN`).
 
@@ -47,6 +47,16 @@ Your existing Python implementation is untouched: this lives in its own director
 - Optional `.env` file; `SERVER_PORT` is honoured; the health endpoint can be disabled; binaries are auto-discovered; startup prints which of Lightpanda/ffmpeg/ffprobe were found and what degrades without them; temp files go to `/home/container/tmp` and stale ones are purged; the browser is stopped between polls; Lightpanda telemetry is disabled.
 
 > **Not verified against live services.** The Rust code could not be compiled where these changes were written, and nothing was tested against live Reddit or Telegram. Run `cargo test` first. The JavaScript extraction and the ffmpeg commands were exercised against local fixtures. Details that depend on Reddit's real markup (`data-timestamp`, the next-button link, the old.reddit gallery tiles, the crosspost URL shape) are assumptions to confirm with `fetch-test`.
+
+## Delivery guarantees, NSFW and recovery
+
+- **A post is marked seen only after Telegram confirms delivery.** Each delivery is journalled in the state file before it starts (`processing`), so a crash or redeploy mid-delivery leaves a retryable record instead of a lost post. Failures stay in the persisted retry queue: exponential backoff (`MAX_RETRY_BACKOFF_SECS`), then *parked* after `MAX_DELIVERY_ATTEMPTS` failures (retried every `PARKED_RETRY_SECS`, 4x that for permanent failures such as oversize files). Parked posts are never dropped; `MAX_DELIVERY_ATTEMPTS=0` disables parking. States: *pending* (waiting), *processing* (journal), *parked* (failed for now), *delivered* (seen). State writes are write-temp + fsync + rename.
+- Posts are marked seen without delivery only by explicit design: first-run seeding (`SEND_BACKLOG_ON_FIRST_RUN=false`), the media-only/spoiler/NSFW filters you configured, duplicate media already sent, and the opt-in `CATCHUP_MAX_AGE_HOURS`.
+- **Recovery of posts that older builds wrongly marked seen** (log lines `giving up on post; marked seen`): set `RECOVER_POST_IDS=1y51fx2,1y5hiyu,1y5iew8,1y5pvme` and restart. Each id is looked up again (`/by_id/t3_<id>`), forgotten from the seen set and queued for normal delivery; a `recovered:<id>` marker makes it a one-time action. The seen database itself is never reset.
+- **NSFW is delivered by default** (`ALLOW_NSFW=true`, also when the variable is missing). NSFW is detected from old Reddit's `over18` listing marker; delivered captions get an `[NSFW]` label; logs show `nsfw=true` on `delivery started` / `delivered post`; group summaries report `nsfw_detected`, `nsfw_allowed`, `filtered_nsfw` (0 unless you disable NSFW). The browser also sends the `over18=1` cookie. **Reddit only lists NSFW posts to accounts with "show mature content" enabled**, so the account behind `REDDIT_SESSION_COOKIE` must have it on; the bot cannot see posts Reddit hides from the account. Verify with `reddit-telegram-bot fetch-test <subreddit>`: it prints `nsfw=` per post and the number marked NSFW.
+- **Logs:** `group processing summary` is internally consistent (`fresh = seeded + skipped + deferred + sent + failed + unprocessed`, checked at runtime) and `cycle outcome` reports delivered / retries delivered / failed attempts split into gallery, download and Telegram causes / parked / recovered / NSFW counts / pending queue sizes. Failure lines carry post id, subreddit, media type, attempt, failure kind and reason.
+
+**Images:** the resizer used to fail on large portrait photos because its ffmpeg filter chain mis-evaluated the pad step (`Padded dimensions cannot be smaller than input dimensions`, reproduced for 6071x8598, 5000x7000, 4000x5667). Target sizes are now computed in Rust and passed as literals; JPEGs are decoded at reduced size (`-lowres`). Measured here for a 6071x8598 image: peak RAM 147 MiB plain / 90 MiB JPEG low-res / 220 MiB for the PNG equivalent. `RESIZE_MAX_PIXELS` (default 40 MP) bounds the decode; anything the resizer cannot handle is still sent as a document.
 
 ## How it works
 - `reddit_browser.rs` – spawns `lightpanda serve`, talks CDP over WebSocket, opens one target, navigates,
@@ -68,7 +78,7 @@ SQLite and remote state services are deliberately not used. The bot stores its b
 DEFAULT_CHAT_ID=@animechannel
 SUBREDDITS=anime,manga,animememes,AnimeART     # many subs -> one channel
 MEDIA_ONLY=true                                 # only images / GIFs / videos, except flagged NSFW posts when INCLUDE_NSFW=true
-INCLUDE_NSFW=true                               # send Reddit-marked 18+ posts
+ALLOW_NSFW=true                                 # send Reddit-marked 18+ posts (default; INCLUDE_NSFW is the older name)
 SPOILER_MODE=mark                               # mark | skip | ignore
 ```
 - **Many subs, one channel:** `SUBREDDITS` (comma list; `name=@chat` overrides the channel) and/or numbered
@@ -78,7 +88,7 @@ SPOILER_MODE=mark                               # mark | skip | ignore
   and hiding posts from quieter communities. `GROUP_REQUESTS=false` schedules each subreddit as its own group.
   The same image/video posted in several subs is sent to a channel once (`DEDUPE_MEDIA`).
 - **Media only:** `MEDIA_ONLY=true` (global) or `SUBREDDIT_n_MEDIA_ONLY` (per sub) drops text/self posts with no external URL. Reddit-marked NSFW posts are still forwarded when `INCLUDE_NSFW=true`; external URLs that the downloader does not support are sent as the Reddit post link.
-- **NSFW:** `INCLUDE_NSFW=true` (default) keeps posts Reddit marks with its `over18`/NSFW listing marker. The browser still needs a valid `REDDIT_SESSION_COOKIE` from an account authorized to view mature content; enable the mature-content preference on Reddit and Old Reddit before copying the session cookie. This does not bypass Reddit age checks or restrictions.
+- **NSFW:** `ALLOW_NSFW=true` (default; the older `INCLUDE_NSFW` still works) keeps posts Reddit marks with its `over18`/NSFW listing marker. The browser still needs a valid `REDDIT_SESSION_COOKIE` from an account authorized to view mature content; enable the mature-content preference on Reddit and Old Reddit before copying the session cookie. This does not bypass Reddit age checks or restrictions.
 - **Separate files:** seen IDs are stored at `/home/container/data/seen_posts.json`; console logs are also written to `/home/container/logs/bot.log` (with one `.log.1` backup at 5 MiB). Set `STATE_PATH` and `LOG_PATH` independently to change these locations.
 - **Spoilers:** posts flagged as spoilers are sent with Telegram's spoiler overlay (`has_spoiler`) and the title in a
   spoiler tag; `skip` drops them, `ignore` treats them normally. Detection = old.reddit's spoiler stamp/flair or a

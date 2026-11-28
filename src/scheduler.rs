@@ -60,6 +60,11 @@ pub fn caption(p: &Post, spoiler: bool, o: CaptionOpts) -> String {
             parts.push(if spoiler { format!("<tg-spoiler>{t}</tg-spoiler>") } else { t });
         }
         parts.extend(tail.iter().cloned());
+        if p.nsfw {
+            if let Some(first) = parts.first_mut() {
+                *first = format!("[NSFW] {first}");
+            }
+        }
         out = parts.join("\n\n");
         if out.chars().count() <= 1000 {
             break;
@@ -82,6 +87,103 @@ fn delivery_retry_delay(interval: Duration, attempts: u8) -> Duration {
     interval
         .saturating_mul(1u32 << shift)
         .min(Duration::from_secs(6 * 60 * 60))
+}
+
+/// Next step for a failed post. `parked` = retry budget used up (or permanently undeliverable for
+/// now): it is retried slowly but never dropped and never marked seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetryPlan {
+    parked: bool,
+    delay: Duration,
+}
+
+fn plan_retry(attempts: u8, permanent: bool, interval: Duration, max_attempts: u8, backoff_cap: Duration, parked_retry: Duration) -> RetryPlan {
+    if permanent {
+        // e.g. a file over Telegram's size limit: no point retrying often, but never forget it.
+        return RetryPlan { parked: true, delay: parked_retry.saturating_mul(4) };
+    }
+    if max_attempts > 0 && attempts >= max_attempts {
+        return RetryPlan { parked: true, delay: parked_retry };
+    }
+    RetryPlan { parked: false, delay: delivery_retry_delay(interval, attempts).min(backoff_cap) }
+}
+
+/// Why a delivery attempt failed; tracked separately in the statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    Gallery,
+    Telegram,
+    Download,
+}
+
+fn classify_failure(e: &anyhow::Error) -> FailureKind {
+    if e.downcast_ref::<TgError>().is_some() {
+        return FailureKind::Telegram;
+    }
+    let m = e.to_string().to_ascii_lowercase();
+    if m.contains("gallery extraction") || m.contains("gallery media could not") || m.contains("gallery metadata") || m.contains("html gallery") {
+        FailureKind::Gallery
+    } else {
+        FailureKind::Download
+    }
+}
+
+fn media_label(m: &Media) -> &'static str {
+    match m {
+        Media::Image(_) => "image",
+        Media::Gif(_) => "gif",
+        Media::Mp4(_) => "mp4",
+        Media::RedditVideo(_) => "reddit_video",
+        Media::Gallery(_) => "gallery",
+        Media::None => "link_or_text",
+    }
+}
+
+/// Outcomes accumulated over one polling cycle (logged as "cycle outcome").
+#[derive(Debug, Clone, Default)]
+struct CycleStats {
+    delivered: u32,
+    retries_delivered: u32,
+    failed_attempts: u32,
+    gallery_failures: u32,
+    download_failures: u32,
+    telegram_failures: u32,
+    parked: u32,
+    flood_pauses: u32,
+    recovered: u32,
+    nsfw_detected: u32,
+    nsfw_allowed: u32,
+    nsfw_delivered: u32,
+}
+
+impl CycleStats {
+    fn note_failure(&mut self, kind: FailureKind) {
+        self.failed_attempts += 1;
+        match kind {
+            FailureKind::Gallery => self.gallery_failures += 1,
+            FailureKind::Telegram => self.telegram_failures += 1,
+            FailureKind::Download => self.download_failures += 1,
+        }
+    }
+}
+
+/// Per-group accounting. Every fresh post ends up in exactly one bucket, so the summary can be
+/// checked for consistency: fresh == seeded + skipped + deferred_existing + sent + failed + unprocessed.
+#[derive(Debug, Default)]
+struct GroupTally {
+    fresh: u32,
+    seeded: u32,
+    skipped: u32,
+    deferred_existing: u32,
+    sent: u32,
+    failed: u32,
+    unprocessed: u32,
+}
+
+impl GroupTally {
+    fn accounted(&self) -> u32 {
+        self.seeded + self.skipped + self.deferred_existing + self.sent + self.failed + self.unprocessed
+    }
 }
 
 fn fnv64(s: &str) -> u64 {
@@ -439,7 +541,7 @@ impl Deliverer {
     async fn shrink(&self, path: &Path) -> Option<md::TempFile> {
         let dim = self.cfg.photo_max_dim;
         for (d, q) in [(dim, 3u8), (dim, 8), (dim.min(1600), 8)] {
-            match md::shrink_image(&self.cfg.ffmpeg_bin, &self.cfg.ffprobe_bin, path, d, q).await {
+            match md::shrink_image(&self.cfg.ffmpeg_bin, &self.cfg.ffprobe_bin, path, d, q, self.cfg.resize_max_pixels).await {
                 Ok(t) => {
                     if t.size().await <= self.cfg.max_photo_bytes {
                         return Some(t);
@@ -705,14 +807,16 @@ pub struct Scheduler {
     flood_until: Option<Instant>,
     /// Gallery JSON routes are blocked for this IP until this moment.
     json_blocked_until: Option<Instant>,
+    stats: CycleStats,
 }
 
 impl Scheduler {
     pub fn new(cfg: Arc<Config>, browser: Browser, store: SeenStore, deliverer: Deliverer, health: Arc<Health>, token: CancellationToken) -> Self {
-        Self { cfg, browser, store, deliverer, health, token, cycles: 0, penalty: Duration::ZERO, next_group: 0, flood_until: None, json_blocked_until: None }
+        Self { cfg, browser, store, deliverer, health, token, cycles: 0, penalty: Duration::ZERO, next_group: 0, flood_until: None, json_blocked_until: None, stats: CycleStats::default() }
     }
 
     pub async fn run(mut self) {
+        self.recover_posts().await;
         loop {
             if self.token.is_cancelled() {
                 break;
@@ -861,6 +965,8 @@ impl Scheduler {
         self.store.flush_if_due(cfg.flush_min).await;
         self.penalty = if limited { next_penalty(self.penalty) } else { Duration::ZERO };
         info!(done, total = n, secs = started.elapsed().as_secs(), "cycle summary");
+        self.log_cycle_outcome();
+        self.stats = CycleStats::default();
         Ok(())
     }
 
@@ -1116,9 +1222,17 @@ impl Scheduler {
         if !rate_limited {
             // Only old.reddit renders the gallery tiles without Reddit's new JS app (which never
             // hydrates in Lightpanda: 0 of 636 www attempts worked in production logs, versus 78 %
-            // for old.reddit). The second entry is a plain retry for a transient page failure.
+            // for old.reddit). Further entries are alternative routes to the same page.
             let old_page = format!("https://old.reddit.com/comments/{id}/");
-            let html_urls = [old_page.clone(), old_page];
+            let old_permalink = canonical_permalink.replace("https://www.reddit.com", "https://old.reddit.com");
+            let old_gallery = format!("https://old.reddit.com/gallery/{id}");
+            // Independent routes to the same page, so one transient failure is not repeated verbatim.
+            let mut html_urls: Vec<String> = vec![old_page];
+            for candidate in [old_permalink, old_gallery] {
+                if candidate.starts_with("https://old.reddit.com/") && !html_urls.contains(&candidate) {
+                    html_urls.push(candidate);
+                }
+            }
             for (index, url) in html_urls.iter().enumerate() {
                 let left = budget.saturating_sub(started.elapsed());
                 if left.is_zero() {
@@ -1263,10 +1377,17 @@ impl Scheduler {
         media_only && p.media == Media::None && p.source_url.is_empty() && !(p.nsfw && self.cfg.include_nsfw)
     }
 
-    /// Queues a failed post for a backed-off retry, or gives up on it after too many attempts
-    /// (or at once for permanent failures such as files over Telegram's size limit), so one
-    /// undeliverable post can never clog the retry queue forever.
-    async fn record_failure(&mut self, chat: &str, post: &Post, media_only: bool, gallery_index: usize, attempts: u8, error: &anyhow::Error) {
+    /// Records a failed delivery attempt. The post is NEVER marked seen here: it stays in the
+    /// persisted retry queue until Telegram confirms delivery. Normal failures back off
+    /// exponentially (capped by MAX_RETRY_BACKOFF_SECS); after MAX_DELIVERY_ATTEMPTS the post is
+    /// "parked" (retried every PARKED_RETRY_SECS, still never dropped). Returns true if the post
+    /// became parked by this failure.
+    async fn record_failure(&mut self, chat: &str, post: &Post, media_only: bool, gallery_index: usize, attempts: u8, error: &anyhow::Error) -> bool {
+        let kind = classify_failure(error);
+        self.stats.note_failure(kind);
+        let reason: String = format!("{error:#}").chars().take(300).collect();
+        let first_failed = self.store.pending_first_failed(chat, &post.id).unwrap_or_else(unix_now);
+
         // Telegram flood control: not the post's fault. Pause all sending until the wait is over,
         // keep the post queued without using up one of its attempts.
         let flood_wait = error
@@ -1274,6 +1395,7 @@ impl Scheduler {
             .filter(|e| e.code == 429)
             .map(|e| e.retry_after.unwrap_or(30).saturating_add(5));
         if let Some(wait) = flood_wait {
+            self.stats.flood_pauses += 1;
             self.flood_until = Some(Instant::now() + Duration::from_secs(wait));
             self.store.upsert_pending(PendingDelivery {
                 chat: chat.to_string(),
@@ -1282,32 +1404,167 @@ impl Scheduler {
                 attempts: attempts.saturating_sub(1),
                 retry_at_unix: unix_now().saturating_add(wait),
                 gallery_index,
+                processing: false,
+                parked: false,
+                last_error: reason,
+                first_failed_unix: first_failed,
             });
             self.store.flush().await;
-            warn!(post = %post.id, wait_secs = wait, "Telegram flood control; pausing sends and retrying after the wait");
-            return;
+            warn!(post = %post.id, sub = %post.subreddit, media = media_label(&post.media), wait_secs = wait, "Telegram flood control; pausing sends and retrying after the wait");
+            return false;
         }
+
         let permanent = md::is_too_large(error);
-        if permanent || attempts >= self.cfg.max_delivery_attempts {
-            warn!(post = %post.id, attempts, permanent, reason = %error, "giving up on post; marked seen so it cannot block the queue");
-            self.mark_seen(chat, &post.id);
-            self.store.remove_pending(chat, &post.id);
-            self.store.flush().await;
-            return;
+        let plan = plan_retry(
+            attempts,
+            permanent,
+            self.cfg.interval,
+            self.cfg.max_delivery_attempts,
+            self.cfg.max_retry_backoff,
+            self.cfg.parked_retry,
+        );
+        let newly_parked = plan.parked && !self.store.is_parked(chat, &post.id);
+        if newly_parked {
+            self.stats.parked += 1;
         }
-        let delay = delivery_retry_delay(self.cfg.interval, attempts);
         self.store.upsert_pending(PendingDelivery {
             chat: chat.to_string(),
             post: post.clone(),
             media_only,
             attempts,
-            retry_at_unix: unix_now().saturating_add(delay.as_secs()),
+            retry_at_unix: unix_now().saturating_add(plan.delay.as_secs()),
             gallery_index,
+            processing: false,
+            parked: plan.parked,
+            last_error: reason,
+            first_failed_unix: first_failed,
         });
         // Persist failures immediately: a process restart must not erase
         // the retry queue or a gallery's resume position.
         self.store.flush().await;
-        warn!(post = %post.id, attempt = attempts, retry_in_secs = delay.as_secs(), reason = %error, "delivery failed; persisted retry queued");
+        warn!(
+            post = %post.id,
+            sub = %post.subreddit,
+            media = media_label(&post.media),
+            nsfw = post.nsfw,
+            failure = ?kind,
+            attempt = attempts,
+            parked = plan.parked,
+            permanent,
+            retry_in_secs = plan.delay.as_secs(),
+            reason = %error,
+            "delivery failed; post stays queued (it is NOT marked seen)"
+        );
+        newly_parked
+    }
+
+    /// Journals "delivery started" so a crash mid-delivery leaves a retryable record behind.
+    async fn begin_processing(&mut self, chat: &str, p: &Post, media_only: bool, attempts: u8) {
+        let first_failed = self.store.pending_first_failed(chat, &p.id).unwrap_or(0);
+        self.store.upsert_pending(PendingDelivery {
+            chat: chat.to_string(),
+            post: p.clone(),
+            media_only,
+            attempts,
+            retry_at_unix: unix_now(),
+            gallery_index: 0,
+            processing: true,
+            parked: false,
+            last_error: String::new(),
+            first_failed_unix: first_failed,
+        });
+        self.store.flush().await;
+    }
+
+    /// Called only after Telegram confirmed delivery: marks the post seen, clears its retry
+    /// record and writes the state to disk before anything else happens.
+    async fn finish_delivered(&mut self, chat: &str, p: &Post, mkey: Option<String>) {
+        self.mark_seen(chat, &p.id);
+        if let Some(k) = mkey {
+            self.store.insert(&k);
+        }
+        self.store.remove_pending(chat, &p.id);
+        self.store.flush().await;
+        self.stats.delivered += 1;
+        if p.nsfw {
+            self.stats.nsfw_delivered += 1;
+        }
+    }
+
+    /// Looks a single post up by id (old Reddit renders `/by_id/t3_<id>` like a listing page).
+    async fn fetch_post_by_id(&mut self, id: &str) -> Result<Option<Post>> {
+        let url = format!("{}/by_id/t3_{}", self.cfg.reddit_base.trim_end_matches('/'), id);
+        let json = self.browser.fetch(&url).await?;
+        match parse_listing(&json, 10)? {
+            (PageStatus::Ok(posts), _) => Ok(posts.into_iter().find(|p| p.id.eq_ignore_ascii_case(id))),
+            (PageStatus::Blocked(reason), _) => bail!("Reddit blocked the lookup: {reason}"),
+            (PageStatus::RateLimited, _) => bail!("Reddit rate limited the lookup"),
+        }
+    }
+
+    /// Recovery for posts that were marked seen without being delivered (for example by the old
+    /// "giving up on post" behaviour). Ids come from RECOVER_POST_IDS; each is processed once
+    /// (a `recovered:<id>` marker is stored), looked up again on Reddit, forgotten from the seen
+    /// set and queued for normal delivery. Existing seen data is otherwise untouched.
+    async fn recover_posts(&mut self) {
+        let ids = self.cfg.recover_post_ids.clone();
+        if ids.is_empty() {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        info!(count = ids.len(), "recovery: re-queuing posts listed in RECOVER_POST_IDS");
+        for (index, id) in ids.iter().enumerate() {
+            if self.token.is_cancelled() {
+                return;
+            }
+            let marker = format!("recovered:{id}");
+            if self.store.contains(&marker) {
+                debug!(post = %id, "recovery: already done earlier");
+                continue;
+            }
+            if index > 0 {
+                sleep(cfg.request_gap).await;
+            }
+            let post = match self.fetch_post_by_id(id).await {
+                Ok(Some(post)) => post,
+                Ok(None) => {
+                    warn!(post = %id, "recovery: post not found on Reddit (deleted, or not visible to this account); will try again at the next start");
+                    continue;
+                }
+                Err(e) => {
+                    warn!(post = %id, reason = %e, "recovery: lookup failed; will try again at the next start");
+                    continue;
+                }
+            };
+            let group = cfg
+                .groups
+                .iter()
+                .find(|g| g.names.iter().any(|n| n.eq_ignore_ascii_case(&post.subreddit)))
+                .or_else(|| cfg.groups.first());
+            let Some(g) = group else { continue };
+            let chat = g.chat_id.clone();
+            self.store.remove_seen(&format!("{chat}|{id}"));
+            self.store.remove_seen(id);
+            if let Some(m) = post.media.key() {
+                self.store.remove_seen(&media_key(&chat, m));
+            }
+            self.store.upsert_pending(PendingDelivery {
+                chat: chat.clone(),
+                post: post.clone(),
+                media_only: g.media_only,
+                attempts: 0,
+                retry_at_unix: unix_now(),
+                gallery_index: 0,
+                processing: false,
+                parked: false,
+                last_error: "recovered by RECOVER_POST_IDS".into(),
+                first_failed_unix: unix_now(),
+            });
+            self.store.insert(&marker);
+            self.stats.recovered += 1;
+            self.store.flush().await;
+            info!(post = %id, sub = %post.subreddit, chat = %chat, media = media_label(&post.media), nsfw = post.nsfw, "recovery: post re-queued for delivery");
+        }
     }
 
     async fn retry_pending(&mut self, cycle_started: Instant) {
@@ -1322,6 +1579,7 @@ impl Scheduler {
             let chat = item.chat.clone();
             let id = item.post.id.clone();
             if self.is_seen(&chat, &id) {
+                // Delivered earlier (e.g. by the normal feed path): nothing left to do.
                 self.store.remove_pending(&chat, &id);
                 continue;
             }
@@ -1342,6 +1600,7 @@ impl Scheduler {
                 }
             }
             if self.is_text_only_filtered(&item.post, item.media_only) {
+                // Resolved to a text-only post in a media-only feed: skipped by design.
                 self.mark_seen(&chat, &id);
                 self.store.remove_pending(&chat, &id);
                 self.store.flush().await;
@@ -1354,6 +1613,7 @@ impl Scheduler {
                 None
             };
             if mkey.as_ref().is_some_and(|key| self.store.contains(key)) {
+                // The same media was already delivered to this channel.
                 self.mark_seen(&chat, &id);
                 self.store.remove_pending(&chat, &id);
                 self.store.flush().await;
@@ -1361,16 +1621,14 @@ impl Scheduler {
             }
 
             let post = item.post.clone();
+            info!(post = %id, sub = %post.subreddit, media = media_label(&post.media), nsfw = post.nsfw, attempt = next_attempt, parked = item.parked, "retry started");
+            self.begin_processing(&chat, &post, item.media_only, item.attempts).await;
             let (gallery_index, result) = self.deliver_post(&chat, &post, item.media_only, item.gallery_index).await;
             match result {
                 Ok(()) => {
-                    self.mark_seen(&chat, &id);
-                    if let Some(key) = mkey {
-                        self.store.insert(&key);
-                    }
-                    self.store.remove_pending(&chat, &id);
-                    self.store.flush().await;
-                    info!(post = %id, "persisted retry delivered");
+                    self.finish_delivered(&chat, &post, mkey).await;
+                    self.stats.retries_delivered += 1;
+                    info!(post = %id, sub = %post.subreddit, media = media_label(&post.media), nsfw = post.nsfw, attempt = next_attempt, "persisted retry delivered");
                 }
                 Err(error) => {
                     self.record_failure(&chat, &post, item.media_only, gallery_index, next_attempt, &error).await;
@@ -1432,6 +1690,7 @@ impl Scheduler {
                 fresh.push(p);
             }
         }
+        let unique = fetched as u32 - duplicate_in_batch;
 
         // Reddit returns /new newest-first but /hot best-ranked-first. Reverse only /new so
         // newly published posts are delivered chronologically; the stable sort then also
@@ -1440,15 +1699,18 @@ impl Scheduler {
         if g.sort == Sort::New {
             fresh.sort_by_key(|p| p.created_ms);
         }
-        let fresh_count = fresh.len() as u32;
-        if fresh_count > 0 {
-            info!(subs = %g.names.join("+"), sort = g.sort.path(), new = fresh_count, "processing");
+        let mut tally = GroupTally { fresh: fresh.len() as u32, ..GroupTally::default() };
+        // NSFW posts are counted once, when they first appear (not on every later poll).
+        let nsfw_detected = fresh.iter().filter(|p| p.nsfw).count() as u32;
+        self.stats.nsfw_detected += nsfw_detected;
+        if tally.fresh > 0 {
+            info!(subs = %g.names.join("+"), sort = g.sort.path(), new = tally.fresh, nsfw = nsfw_detected, "processing");
         }
 
-        let (mut sent, mut seeded, mut skipped, mut retry_deferred) = (0u32, 0u32, 0u32, 0u32);
-        let (mut filtered_nsfw, mut filtered_media_only, mut filtered_spoiler, mut duplicate_media, mut failed) =
+        let (mut filtered_nsfw, mut filtered_media_only, mut filtered_spoiler, mut duplicate_media, mut expired) =
             (0u32, 0u32, 0u32, 0u32, 0u32);
-        let (mut expired, mut crossposts_resolved) = (0u32, 0u32);
+        let (mut crossposts_resolved, mut parked_now, mut failed_waiting) = (0u32, 0u32, 0u32);
+        let mut nsfw_allowed = 0u32;
 
         // Track first-run initialization separately for /new and /hot. Seed every
         // post in each new stream before marking it initialized, including when the
@@ -1464,7 +1726,7 @@ impl Scheduler {
                 if uninitialized.contains(&sub.to_ascii_lowercase()) {
                     self.mark_seen(chat, &post.id);
                     seeded_ids.insert(post.id.clone());
-                    seeded += 1;
+                    tally.seeded += 1;
                 }
             }
             fresh.retain(|post| !seeded_ids.contains(&post.id));
@@ -1473,8 +1735,8 @@ impl Scheduler {
             self.store.mark_sub(&sub_key(chat, name, g.sort));
         }
 
-        // While catching up, posts older than the maximum catch-up age are marked seen instead of
-        // sent, so a long outage (or an evicted seen-id) can never flood the channel with old posts.
+        // Opt-in only (CATCHUP_MAX_AGE_HOURS > 0): posts older than the limit are skipped while
+        // catching up. Off by default, so nothing is ever dropped silently.
         let max_age_ms = self.cfg.catchup_max_age.as_millis() as u64;
         let age_cutoff = if max_age_ms > 0 && g.sort == Sort::New {
             unix_now().saturating_mul(1000).saturating_sub(max_age_ms)
@@ -1482,6 +1744,8 @@ impl Scheduler {
             0
         };
 
+        let to_process = fresh.len() as u32;
+        let mut processed = 0u32;
         for mut p in fresh {
             if cycle_started.elapsed() >= self.cfg.cycle_budget {
                 info!(sub = %g.names.join("+"), "cycle delivery budget reached; remaining unseen posts will be picked up next poll");
@@ -1494,19 +1758,25 @@ impl Scheduler {
                 info!(sub = %g.names.join("+"), "Telegram flood control active; remaining posts wait for the next poll");
                 break;
             }
+            processed += 1;
             let sub: String = if p.subreddit.is_empty() { g.names[0].clone() } else { p.subreddit.clone() };
             self.health.set_stage(&format!("post {} from r/{sub}", p.id), 0);
 
             // Queued items are retried independently of the Reddit listing.
             if self.store.has_pending(chat, &p.id) {
-                retry_deferred += 1;
+                tally.deferred_existing += 1;
                 continue;
             }
             if p.nsfw && !self.cfg.include_nsfw {
+                // Only when the operator set ALLOW_NSFW=false.
                 self.mark_seen(chat, &p.id);
                 filtered_nsfw += 1;
-                skipped += 1;
+                tally.skipped += 1;
                 continue;
+            }
+            if p.nsfw {
+                nsfw_allowed += 1;
+                self.stats.nsfw_allowed += 1;
             }
             if age_cutoff > 0
                 && p.created_ms > 0
@@ -1515,7 +1785,7 @@ impl Scheduler {
             {
                 self.mark_seen(chat, &p.id);
                 expired += 1;
-                skipped += 1;
+                tally.skipped += 1;
                 continue;
             }
             if p.crosspost && p.media == Media::None && p.source_url.is_empty() {
@@ -1526,8 +1796,12 @@ impl Scheduler {
                         crossposts_resolved += 1;
                     }
                     Err(error) => {
-                        failed += 1;
-                        self.record_failure(chat, &p, g.media_only, 0, 1, &error).await;
+                        tally.failed += 1;
+                        if self.record_failure(chat, &p, g.media_only, 0, 1, &error).await {
+                            parked_now += 1;
+                        } else {
+                            failed_waiting += 1;
+                        }
                         continue;
                     }
                 }
@@ -1537,13 +1811,13 @@ impl Scheduler {
             if self.is_text_only_filtered(&p, g.media_only) {
                 self.mark_seen(chat, &p.id);
                 filtered_media_only += 1;
-                skipped += 1;
+                tally.skipped += 1;
                 continue;
             }
             if p.spoiler && self.cfg.spoiler_mode == SpoilerMode::Skip {
                 self.mark_seen(chat, &p.id);
                 filtered_spoiler += 1;
-                skipped += 1;
+                tally.skipped += 1;
                 continue;
             }
             let mkey = if self.cfg.dedupe_media { p.media.key().map(|m| media_key(chat, m)) } else { None };
@@ -1552,53 +1826,95 @@ impl Scheduler {
                     debug!(post = %p.id, "same media already sent to this channel; skipping");
                     self.mark_seen(chat, &p.id);
                     duplicate_media += 1;
-                    skipped += 1;
+                    tally.skipped += 1;
                     continue;
                 }
             }
 
-            info!(sub = %sub, post = %p.id, "delivery started");
+            info!(sub = %sub, post = %p.id, media = media_label(&p.media), nsfw = p.nsfw, "delivery started");
+            self.begin_processing(chat, &p, g.media_only, 0).await;
             let (gallery_index, result) = self.deliver_post(chat, &p, g.media_only, 0).await;
             match result {
                 Ok(()) => {
-                    info!(sub = %sub, post = %p.id, "delivered post");
-                    self.mark_seen(chat, &p.id);
-                    if let Some(k) = mkey {
-                        self.store.insert(&k);
-                    }
-                    self.store.remove_pending(chat, &p.id);
-                    sent += 1;
+                    // Seen is recorded only now, after Telegram confirmed the delivery.
+                    self.finish_delivered(chat, &p, mkey).await;
+                    info!(sub = %sub, post = %p.id, media = media_label(&p.media), nsfw = p.nsfw, "delivered post");
+                    tally.sent += 1;
                 }
                 Err(error) => {
-                    failed += 1;
-                    self.record_failure(chat, &p, g.media_only, gallery_index, 1, &error).await;
+                    tally.failed += 1;
+                    if self.record_failure(chat, &p, g.media_only, gallery_index, 1, &error).await {
+                        parked_now += 1;
+                    } else {
+                        failed_waiting += 1;
+                    }
                 }
             }
         }
+        tally.unprocessed = to_process - processed;
 
         if g.sort == Sort::New {
             self.update_checkpoints(g, &snapshot);
+        }
+        let (pending_total, pending_waiting, pending_parked, pending_processing) = self.store.pending_counts();
+        let retry_deferred = tally.deferred_existing + failed_waiting;
+        if tally.accounted() != tally.fresh {
+            warn!(fresh = tally.fresh, accounted = tally.accounted(), "summary accounting mismatch (please report)");
         }
         info!(
             subs = %g.names.join("+"),
             sort = g.sort.path(),
             fetched,
+            unique,
             per_sub = %per_sub,
-            fresh = fresh_count,
+            fresh = tally.fresh,
             already_seen,
             duplicate_in_batch,
-            seeded,
+            seeded = tally.seeded,
             expired,
             crossposts_resolved,
             filtered_nsfw,
             filtered_media_only,
             filtered_spoiler,
             duplicate_media,
-            sent,
-            failed,
-            skipped,
+            nsfw_detected,
+            nsfw_allowed,
+            sent = tally.sent,
+            failed = tally.failed,
+            parked_now,
             retry_deferred,
+            unprocessed = tally.unprocessed,
+            skipped = tally.skipped,
+            pending_total,
+            pending_waiting,
+            pending_parked,
+            pending_processing,
             "group processing summary"
+        );
+    }
+
+    /// One line per cycle with the terminal outcomes, split by cause, so failed retries are not hidden.
+    fn log_cycle_outcome(&self) {
+        let st = &self.stats;
+        let (pending_total, pending_waiting, pending_parked, pending_processing) = self.store.pending_counts();
+        info!(
+            delivered = st.delivered,
+            retries_delivered = st.retries_delivered,
+            failed_attempts = st.failed_attempts,
+            gallery_failures = st.gallery_failures,
+            download_failures = st.download_failures,
+            telegram_failures = st.telegram_failures,
+            parked = st.parked,
+            flood_pauses = st.flood_pauses,
+            recovered = st.recovered,
+            nsfw_detected = st.nsfw_detected,
+            nsfw_allowed = st.nsfw_allowed,
+            nsfw_delivered = st.nsfw_delivered,
+            pending_total,
+            pending_waiting,
+            pending_parked,
+            pending_processing,
+            "cycle outcome"
         );
     }
 }
@@ -1822,5 +2138,59 @@ mod tests {
         assert_eq!(found, Some(242));
         let other: anyhow::Error = TgError { code: 400, desc: "Bad Request".into(), retry_after: None }.into();
         assert!(other.downcast_ref::<TgError>().filter(|t| t.code == 429).is_none());
+    }
+
+    #[test]
+    fn nsfw_posts_get_a_label_in_the_caption() {
+        let o = CaptionOpts { title: true, footer: true, link: false };
+        let mut p = post("Hello", false);
+        p.nsfw = true;
+        assert_eq!(caption(&p, false, o), "[NSFW] Hello\n\nr/anime • u/bob");
+        // spoiler wrapping stays inside the label
+        assert!(caption(&p, true, o).starts_with("[NSFW] <tg-spoiler>Hello</tg-spoiler>"));
+        // SFW captions are unchanged; no caption at all stays empty
+        assert_eq!(caption(&post("Hello", false), false, o), "Hello\n\nr/anime • u/bob");
+        assert_eq!(caption(&p, false, CaptionOpts { title: false, footer: false, link: false }), "");
+        assert!(caption(&{ let mut long = post(&"x".repeat(5000), false); long.nsfw = true; long }, false, o).chars().count() <= 1024);
+    }
+
+    #[test]
+    fn failed_posts_are_parked_not_dropped() {
+        let (interval, cap, parked) = (Duration::from_secs(900), Duration::from_secs(21600), Duration::from_secs(21600));
+        // ordinary failures back off exponentially, capped
+        assert_eq!(plan_retry(1, false, interval, 8, cap, parked), RetryPlan { parked: false, delay: Duration::from_secs(900) });
+        assert_eq!(plan_retry(2, false, interval, 8, cap, parked).delay, Duration::from_secs(1800));
+        assert_eq!(plan_retry(7, false, interval, 8, cap, parked).delay, cap);
+        // the 8th failure parks the post (the old code marked it seen and forgot it)
+        assert_eq!(plan_retry(8, false, interval, 8, cap, parked), RetryPlan { parked: true, delay: parked });
+        assert_eq!(plan_retry(200, false, interval, 8, cap, parked).parked, true);
+        // MAX_DELIVERY_ATTEMPTS=0 never parks
+        assert!(!plan_retry(250, false, interval, 0, cap, parked).parked);
+        // permanent failures (oversize) are parked at once with a long wait, still retried
+        assert_eq!(plan_retry(1, true, interval, 8, cap, parked), RetryPlan { parked: true, delay: parked * 4 });
+        // a custom cap is honoured
+        assert_eq!(plan_retry(5, false, interval, 8, Duration::from_secs(1000), parked).delay, Duration::from_secs(1000));
+    }
+
+    #[test]
+    fn failures_are_classified_by_cause() {
+        let tg: anyhow::Error = TgError { code: 400, desc: "Bad Request".into(), retry_after: None }.into();
+        assert_eq!(classify_failure(&tg), FailureKind::Telegram);
+        assert_eq!(classify_failure(&anyhow::anyhow!("gallery extraction failed; post stays queued for retry: x")), FailureKind::Gallery);
+        assert_eq!(classify_failure(&anyhow::anyhow!("HTML gallery page failed: timeout")), FailureKind::Gallery);
+        assert_eq!(classify_failure(&anyhow::anyhow!("download failed: HTTP 503")), FailureKind::Download);
+        let mut st = CycleStats::default();
+        st.note_failure(FailureKind::Gallery);
+        st.note_failure(FailureKind::Telegram);
+        st.note_failure(FailureKind::Download);
+        assert_eq!((st.failed_attempts, st.gallery_failures, st.telegram_failures, st.download_failures), (3, 1, 1, 1));
+    }
+
+    #[test]
+    fn group_tally_accounts_for_every_fresh_post() {
+        let t = GroupTally { fresh: 10, seeded: 1, skipped: 2, deferred_existing: 1, sent: 3, failed: 2, unprocessed: 1 };
+        assert_eq!(t.accounted(), t.fresh);
+        let off = GroupTally { fresh: 5, sent: 2, ..GroupTally::default() };
+        assert_ne!(off.accounted(), off.fresh);
     }
 }
